@@ -1088,10 +1088,12 @@ async def xg_equipes(equipe: str | None = None, cinq_contre_cinq: bool = False, 
 
 @mcp.tool(output_schema=None)
 @_outil_texte
-async def gsax_gardiens(min_pj: int = 3, limite: int = 10) -> dict:
+async def gsax_gardiens(min_pj: int = 3, limite: int = 10, pires: bool = False) -> dict:
     """Gardiens classés par buts sauvés au-dessus des attentes (GSAx, MoneyPuck).
     Toutes situations. GSAx positif = le gardien arrête plus que la qualité des tirs le prédit.
-    « Meilleur gardien », « qui a le meilleur GSAx » -> cet outil."""
+    « Meilleur gardien », « qui a le meilleur GSAx » -> cet outil (pires=false).
+    « Pire GSAx », « bottom 10 », « les moins bons gardiens », « pires gardiens » -> pires=true
+    (classement du plus négatif au moins négatif). Ne jamais inverser soi-même la liste des meilleurs."""
     situation = "all"
     out = []
     for r in await _mp("goalies"):
@@ -1108,10 +1110,11 @@ async def gsax_gardiens(min_pj: int = 3, limite: int = 10) -> dict:
             "bc": int(ga),
             "sv_pct": round(1 - ga / tirs, 3) if tirs else None,
         })
-    out.sort(key=lambda x: x["gsax"], reverse=True)
+    out.sort(key=lambda x: x["gsax"], reverse=not pires)
     out = out[:limite]
-    reponse = ("Meilleurs GSAx : " + ", ".join(
-        f'{i}. {g["gardien"]} ({g["equipe"]}) {g["gsax"]:+}' for i, g in enumerate(out[:5], 1)) + ".") if out else "Aucun gardien."
+    titre = "Pires GSAx" if pires else "Meilleurs GSAx"
+    reponse = (f"{titre} (min. {min_pj} PJ) : " + ", ".join(
+        f'{i}. {g["gardien"]} ({g["equipe"]}) {g["gsax"]:+}' for i, g in enumerate(out, 1)) + ".") if out else "Aucun gardien."
     return {"reponse": reponse, "gardiens": out}
 
 
