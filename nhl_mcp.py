@@ -1729,6 +1729,123 @@ async def tendances_joueurs(equipe: str = "MTL", stat: str = "tirs", seuil: str 
 _DEMARRAGE = time.time()
 
 
+# ---------- Trios et paires (Daily Faceoff, repli MoneyPuck) ----------
+
+DFO = "https://www.dailyfaceoff.com/teams/{}/line-combinations"
+DFO_SLUGS = {
+    "ANA": "anaheim-ducks", "BOS": "boston-bruins", "BUF": "buffalo-sabres", "CAR": "carolina-hurricanes",
+    "CBJ": "columbus-blue-jackets", "CGY": "calgary-flames", "CHI": "chicago-blackhawks",
+    "COL": "colorado-avalanche", "DAL": "dallas-stars", "DET": "detroit-red-wings", "EDM": "edmonton-oilers",
+    "FLA": "florida-panthers", "LAK": "los-angeles-kings", "MIN": "minnesota-wild", "MTL": "montreal-canadiens",
+    "NJD": "new-jersey-devils", "NSH": "nashville-predators", "NYI": "new-york-islanders",
+    "NYR": "new-york-rangers", "OTT": "ottawa-senators", "PHI": "philadelphia-flyers",
+    "PIT": "pittsburgh-penguins", "SEA": "seattle-kraken", "SJS": "san-jose-sharks", "STL": "st-louis-blues",
+    "TBL": "tampa-bay-lightning", "TOR": "toronto-maple-leafs", "UTA": "utah-mammoth",
+    "VAN": "vancouver-canucks", "VGK": "vegas-golden-knights", "WPG": "winnipeg-jets",
+    "WSH": "washington-capitals",
+}
+DFO_TTL = 900  # 15 min : les trios changent après l'entraînement du matin
+_dfo_diag: dict = {}
+
+
+def _trouver_cle(obj, cle: str):
+    """Cherche récursivement la première valeur d'une clé dans le JSON Next.js."""
+    if isinstance(obj, dict):
+        if cle in obj:
+            return obj[cle]
+        obj = list(obj.values())
+    if isinstance(obj, list):
+        for v in obj:
+            r = _trouver_cle(v, cle)
+            if r is not None:
+                return r
+    return None
+
+
+async def _trios_dfo(eq: str) -> dict | None:
+    url = DFO.format(DFO_SLUGS[eq])
+    hit = _cache.get(url)
+    if hit and time.time() - hit[0] < DFO_TTL:
+        return hit[1]
+    try:
+        r = await _client.get(url, follow_redirects=True, headers={
+            "User-Agent": "Mozilla/5.0 (X11; Linux x86_64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/130 Safari/537.36",
+            "Accept": "text/html"})
+        r.raise_for_status()
+        m = re.search(r'<script id="__NEXT_DATA__"[^>]*>(.*?)</script>', r.text, re.S)
+        if not m:
+            _dfo_diag["dfo"] = "pas de __NEXT_DATA__"
+            return None
+        data = json.loads(m.group(1))
+    except (httpx.HTTPError, ValueError) as e:
+        _dfo_diag["dfo"] = f"erreur : {type(e).__name__} {str(e)[:120]}"
+        return None
+    combos = _trouver_cle(data, "combinations")
+    joueurs = combos.get("players") if isinstance(combos, dict) else None
+    if not joueurs:
+        _dfo_diag["dfo"] = "pas de joueurs"
+        return None
+    groupes: dict[str, list] = {}
+    for j in joueurs:
+        if (j.get("categoryIdentifier") or "ev") != "ev":
+            continue  # avantage numérique / désavantage : ignorés ici
+        g = j.get("groupIdentifier") or ""
+        groupes.setdefault(g, []).append(j)
+    ordre_pos = {"lw": 0, "c": 1, "rw": 2, "ld": 0, "rd": 1, "g1": 0, "g2": 1}
+
+    def noms(g):
+        ls = sorted(groupes.get(g, []), key=lambda j: ordre_pos.get(j.get("positionIdentifier"), 9))
+        return [j.get("name") or "" for j in ls]
+
+    res = {
+        "trios": [noms(f"f{i}") for i in range(1, 5) if groupes.get(f"f{i}")],
+        "paires": [noms(f"d{i}") for i in range(1, 4) if groupes.get(f"d{i}")],
+        "gardiens": noms("g"),
+        "mise_a_jour": combos.get("updatedAt") or _trouver_cle(data, "updatedAt"),
+        "source": "Daily Faceoff",
+    }
+    if not res["trios"]:
+        _dfo_diag["dfo"] = f"groupes inattendus : {sorted(groupes)[:10]}"
+        return None
+    _cache[url] = (time.time(), res)
+    return res
+
+
+async def _trios_mp(eq: str) -> dict:
+    """Repli : combinaisons les plus utilisées cette saison (temps de glace MoneyPuck)."""
+    rows = [r for r in await _mp("lines") if _code_mp(r.get("team")) == eq and r.get("situation") == "5on5"]
+
+    def top(pos, n):
+        ls = sorted((r for r in rows if r.get("position") == pos), key=lambda r: _f(r, "icetime"), reverse=True)
+        return [r.get("name", "").split("-") for r in ls[:n]]
+
+    return {"trios": top("line", 4), "paires": top("pairing", 3), "gardiens": [],
+            "source": "MoneyPuck (combinaisons les plus utilisées cette saison à 5 contre 5)"}
+
+
+@mcp.tool(output_schema=None)
+@_outil_texte
+async def trios(equipe: str = "MTL") -> dict:
+    """TRIOS (lignes d'attaque), PAIRES de défense et gardiens d'une équipe pour le prochain match / ce soir.
+    « Les trios du CH ce soir ? », « qui joue avec Suzuki ? », « les lignes des Leafs », « la 1re paire »,
+    « qui est dans le premier trio ? » -> cet outil. equipe : abréviation ou nom (MTL, CH, Canadiens...)."""
+    eq = _equipe(equipe)
+    _dfo_diag.clear()
+    d = await _trios_dfo(eq)
+    if not d:
+        d = await _trios_mp(eq)
+        if _dfo_diag:
+            d["diag"] = dict(_dfo_diag)
+    nom = NOMS.get(eq, eq)
+    rangs = ["1er", "2e", "3e", "4e"]
+    morceaux = [f'{rangs[i]} trio : {" – ".join(t)}' for i, t in enumerate(d["trios"])]
+    morceaux += [f'{rangs[i]} paire : {" – ".join(p)}' for i, p in enumerate(d["paires"])]
+    if d.get("gardiens"):
+        morceaux.append("Gardiens : " + ", ".join(d["gardiens"]))
+    reponse = f"Trios des {nom} ({d['source']}). " + ". ".join(morceaux) + "."
+    return {"reponse": reponse, "equipe": eq, **d}
+
+
 @mcp.custom_route("/health", methods=["GET"])
 async def sante(request):
     """Hors du chemin secret : dit seulement si le serveur tourne, sans rien exposer d'autre."""
