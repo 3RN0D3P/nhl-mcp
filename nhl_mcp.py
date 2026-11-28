@@ -423,14 +423,24 @@ async def _rangs_joueur(pid: int, gardien: bool, saison: str) -> str:
         return None, len(tri)
 
     if gardien:
+        # Classement officiel de la LNH (même minimum de matchs que l'appli)
+        cats = {"savePctg": "efficacité", "goalsAgainstAverage": "moyenne de buts alloués", "wins": "victoires"}
+        off = await _get(f"{API}/goalie-stats-leaders/current", {"categories": ",".join(cats), "limit": -1})
+        morceaux = []
+        for c, lib in cats.items():
+            liste = off.get(c) or []
+            pos = next((i for i, g in enumerate(liste, 1) if g.get("id") == pid), None)
+            if pos:
+                morceaux.append(f"{pos}e sur {len(liste)} en {lib}")
+        if morceaux:
+            return " Rang LNH (classement officiel) : " + ", ".join(morceaux) + "."
         qual = [r for r in rows if (r.get("gamesPlayed") or 0) >= GARDIEN_MIN_PJ]
         rs, n = rang(qual, "savePct")
         if rs is None:
-            return f" Pas classé parmi les gardiens (minimum {GARDIEN_MIN_PJ} matchs)."
+            return " Pas encore classé parmi les gardiens (pas assez de matchs)."
         rm, _ = rang(qual, "goalsAgainstAverage", haut=False)
-        rv, nv = rang(rows, "wins")
         return (f" Rang LNH parmi les {n} gardiens avec au moins {GARDIEN_MIN_PJ} matchs : {rs}e en efficacité, "
-                f"{rm}e en moyenne de buts alloués ; {rv}e en victoires (sur {nv} gardiens).")
+                f"{rm}e en moyenne de buts alloués.")
     rp, n = rang(rows, "points")
     rb, _ = rang(rows, "goals")
     if rp is None:
