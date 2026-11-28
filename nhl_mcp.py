@@ -403,12 +403,49 @@ async def alignement(equipe: str = "MTL", numero: int | None = None, position: s
     return {"reponse": reponse, "joueurs": joueurs}
 
 
+GARDIEN_MIN_PJ = 5
+
+
+async def _rangs_joueur(pid: int, gardien: bool, saison: str) -> str:
+    """Phrase de rangs LNH calculés depuis l'API stats (jamais estimés par le modèle)."""
+    quoi = "goalie" if gardien else "skater"
+    d = await _get(f"{STATS}/{quoi}/summary", {
+        "isAggregate": "false", "isGame": "false", "start": 0, "limit": -1,
+        "cayenneExp": f"seasonId={saison} and gameTypeId=2"})
+    rows = d.get("data", [])
+    cle_id = "playerId"
+
+    def rang(liste, cle, haut=True):
+        tri = sorted(liste, key=lambda r: (r.get(cle) is None, -(r.get(cle) or 0) if haut else (r.get(cle) or 0)))
+        for i, r in enumerate(tri, 1):
+            if r.get(cle_id) == pid:
+                return i, len(tri)
+        return None, len(tri)
+
+    if gardien:
+        qual = [r for r in rows if (r.get("gamesPlayed") or 0) >= GARDIEN_MIN_PJ]
+        rs, n = rang(qual, "savePct")
+        if rs is None:
+            return f" Pas classé parmi les gardiens (minimum {GARDIEN_MIN_PJ} matchs)."
+        rm, _ = rang(qual, "goalsAgainstAverage", haut=False)
+        rv, nv = rang(rows, "wins")
+        return (f" Rang LNH parmi les {n} gardiens avec au moins {GARDIEN_MIN_PJ} matchs : {rs}e en efficacité, "
+                f"{rm}e en moyenne de buts alloués ; {rv}e en victoires (sur {nv} gardiens).")
+    rp, n = rang(rows, "points")
+    rb, _ = rang(rows, "goals")
+    if rp is None:
+        return ""
+    return f" Rang LNH : {rp}e en points et {rb}e en buts (sur {n} patineurs)."
+
+
 @mcp.tool(output_schema=None)
 @_outil_texte
 async def stats_joueur(nom: str) -> dict:
     """Stats de la saison en cours d'un joueur (buts, passes, points, +/-, tirs, TOI moyen)
-    et ses 5 derniers matchs. Accepte un nom ou un ID. Le total de la saison est dans la phrase
-    de réponse ; les 5 derniers matchs sont des lignes de match, pas des totaux."""
+    et ses 5 derniers matchs, avec son RANG dans la LNH (points pour un patineur ; efficacité,
+    moyenne et victoires pour un gardien). « Stats de X », « rang de X », « X est où dans la ligue ? »
+    -> cet outil. Ne jamais inventer un rang : il est dans la phrase de réponse.
+    Le total de la saison est dans la phrase ; les 5 derniers matchs sont des lignes de match."""
     j = await _trouver_joueur(nom)
     d = await _get(f"{API}/player/{j['id']}/landing")
     saison = (d.get("featuredStats") or {}).get("regularSeason", {}).get("subSeason", {})
@@ -428,6 +465,10 @@ async def stats_joueur(nom: str) -> dict:
 
     if saison and saison_vue == en_cours:
         reponse = f'{qui} ({d.get("currentTeamAbbrev")}), saison en cours : {resume(saison)}.'
+        try:
+            reponse += await _rangs_joueur(j["id"], gardien, en_cours)
+        except (httpx.HTTPError, ValueError, KeyError):
+            pass
     elif not d.get("isActive", True) or (saison_vue and saison_vue < en_cours):
         statut = ("est retraité" if not d.get("isActive", True) else "n'a pas joué dans la LNH cette saison")
         statut += f" (saison en cours : {_saison_txt(en_cours)})"
