@@ -403,6 +403,50 @@ async def alignement(equipe: str = "MTL", numero: int | None = None, position: s
     return {"reponse": reponse, "joueurs": joueurs}
 
 
+@mcp.tool(output_schema=None)
+@_outil_texte
+async def comparer_joueurs(joueur1: str, joueur2: str) -> dict:
+    """COMPARE deux joueurs cette saison. « X est-il meilleur que Y ? », « X ou Y ? », « compare X et Y »,
+    « il est meilleur que Dobes ? » (remplacer « il » par le joueur dont on parlait) -> cet outil.
+    Toujours appeler cet outil pour une comparaison : ne jamais deviner les stats d'un des deux joueurs."""
+    import asyncio
+    js = await asyncio.gather(_trouver_joueur(joueur1), _trouver_joueur(joueur2))
+    ds = await asyncio.gather(*[_get(f"{API}/player/{j['id']}/landing") for j in js])
+    lignes = []
+    for d in ds:
+        st = (d.get("featuredStats") or {}).get("regularSeason", {}).get("subSeason", {}) or {}
+        lignes.append({
+            "joueur": f'{_txt(d.get("firstName"))} {_txt(d.get("lastName"))}',
+            "equipe": d.get("currentTeamAbbrev"),
+            "gardien": d.get("position") == "G",
+            "st": st,
+        })
+    a, b = lignes
+    def nom(x):
+        return f'{x["joueur"]} ({x["equipe"]})'
+    if a["gardien"] and b["gardien"]:
+        def txt(x):
+            st = x["st"]
+            return (f'{nom(x)} : {(st.get("savePctg") or 0):.3f} d\'efficacité, moyenne {(st.get("goalsAgainstAvg") or 0):.2f}, '
+                    f'{st.get("wins", 0)} victoires en {st.get("gamesPlayed", 0)} matchs')
+        sa, sb = a["st"].get("savePctg") or 0, b["st"].get("savePctg") or 0
+        meilleur = a if sa > sb else b
+        verdict = f'Meilleure efficacité : {meilleur["joueur"]}.' if sa != sb else "Même efficacité."
+    elif not a["gardien"] and not b["gardien"]:
+        def txt(x):
+            st = x["st"]
+            return (f'{nom(x)} : {st.get("goals", 0)} buts, {st.get("assists", 0)} passes, {st.get("points", 0)} points '
+                    f'en {st.get("gamesPlayed", 0)} matchs ({st.get("plusMinus", 0):+})')
+        def ppm(x):
+            return (x["st"].get("points") or 0) / max(x["st"].get("gamesPlayed") or 1, 1)
+        meilleur = a if ppm(a) > ppm(b) else b
+        verdict = f'Plus de points par match : {meilleur["joueur"]} ({ppm(meilleur):.2f}).'
+    else:
+        return {"reponse": f'{a["joueur"]} et {b["joueur"]} ne jouent pas à la même position (gardien contre patineur) : '
+                           "pas de comparaison directe."}
+    return {"reponse": f'{txt(a)}. {txt(b)}. {verdict}', "joueurs": [l["joueur"] for l in lignes]}
+
+
 GARDIEN_MIN_PJ = 5
 
 
