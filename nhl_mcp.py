@@ -1864,6 +1864,16 @@ async def _trios_mp(eq: str) -> dict:
             "source": "MoneyPuck (combinaisons les plus utilisées cette saison à 5 contre 5)"}
 
 
+async def _donnees_trios(eq: str) -> dict:
+    _dfo_diag.clear()
+    d = await _trios_dfo(eq)
+    if not d:
+        d = dict(await _trios_mp(eq))
+        if _dfo_diag:
+            d["diag"] = dict(_dfo_diag)
+    return d
+
+
 @mcp.tool(output_schema=None)
 @_outil_texte
 async def trios(equipe: str = "MTL") -> dict:
@@ -1871,12 +1881,7 @@ async def trios(equipe: str = "MTL") -> dict:
     « Les trios du CH ce soir ? », « qui joue avec Suzuki ? », « les lignes des Leafs », « la 1re paire »,
     « qui est dans le premier trio ? » -> cet outil. equipe : abréviation ou nom (MTL, CH, Canadiens...)."""
     eq = _equipe(equipe)
-    _dfo_diag.clear()
-    d = await _trios_dfo(eq)
-    if not d:
-        d = await _trios_mp(eq)
-        if _dfo_diag:
-            d["diag"] = dict(_dfo_diag)
+    d = await _donnees_trios(eq)
     nom = NOMS.get(eq, eq)
     rangs = ["1er", "2e", "3e", "4e"]
     morceaux = [f'{rangs[i]} trio : {" – ".join(t)}' for i, t in enumerate(d["trios"])]
@@ -1885,6 +1890,26 @@ async def trios(equipe: str = "MTL") -> dict:
         morceaux.append("Gardiens : " + ", ".join(d["gardiens"]))
     reponse = f"Trios des {nom} ({d['source']}). " + ". ".join(morceaux) + "."
     return {"reponse": reponse, "equipe": eq, **d}
+
+
+@mcp.custom_route("/trios/{equipe}", methods=["GET"])
+async def trios_json(request):
+    """Hors du chemin secret, pour un capteur REST de Home Assistant : trios publics seulement."""
+    from starlette.responses import JSONResponse
+    try:
+        eq = _equipe(request.path_params["equipe"])
+        d = await _donnees_trios(eq)
+    except ValueError as e:
+        return JSONResponse({"erreur": str(e)}, status_code=400)
+    except httpx.HTTPError as e:
+        return JSONResponse({"erreur": type(e).__name__}, status_code=502)
+    rangs = ["1er", "2e", "3e", "4e"]
+    lignes = [f'{rangs[i]} trio : {" – ".join(t)}' for i, t in enumerate(d["trios"])]
+    lignes += [f'{rangs[i]} paire : {" – ".join(p)}' for i, p in enumerate(d["paires"])]
+    return JSONResponse({"equipe": eq, "source": d["source"], "mise_a_jour": d.get("mise_a_jour"),
+                         "trios": [" – ".join(t) for t in d["trios"]],
+                         "paires": [" – ".join(p) for p in d["paires"]],
+                         "gardiens": d.get("gardiens") or [], "texte": lignes})
 
 
 @mcp.custom_route("/health", methods=["GET"])
