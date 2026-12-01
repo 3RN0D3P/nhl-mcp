@@ -2049,7 +2049,7 @@ async def _probas_moneypuck() -> dict:
             _cotes_diag["mp_fichiers"] = sorted(set(re.findall(r'["\']([^"\']+\.(?:csv|json|js))["\']', r.text)))[:40]
             _cotes_diag["mp_index_len"] = len(r.text)
             _cotes_diag["mp_index_extraits"] = [r.text[max(0, m.start() - 150):m.end() + 150]
-                                                for m in re.finditer(r"(?i)win|predict|odds|%", r.text)][:12]
+                                                for m in re.finditer(r"\.load\(|includedContent'|\.htm[l]?[\"']|\$\.get|fetch\(|ajax", r.text)][:15]
             for js in ("jss/part2.js",):
                 rj = await _client.get(f"https://moneypuck.com/{js}", follow_redirects=True)
                 _cotes_diag["mp_part2_debut"] = f"{rj.status_code} {len(rj.text)} " + rj.text[:400]
