@@ -2101,7 +2101,7 @@ async def diag_cotes(request):
     except httpx.HTTPError as e:
         _cotes_diag["lnh"] = repr(e)
     await _probas_moneypuck()
-    return JSONResponse({"etat": "ok", **_cotes_diag})
+    return JSONResponse({"etat": "ok", **_cotes_diag, "mp_colonnes": dict(_cotes_diag)})
 
 
 @mcp.custom_route("/trios/{equipe}", methods=["GET"])
