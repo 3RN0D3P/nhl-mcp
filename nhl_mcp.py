@@ -2020,49 +2020,30 @@ def _am(v) -> str:
 
 
 async def _probas_moneypuck() -> dict:
-    """Probabilités de victoire d'avant-match de MoneyPuck, par paire (visiteur, domicile)."""
-    url = "https://moneypuck.com/moneypuck/predictions/predictions.csv"
+    """Probabilités de victoire MoneyPuck du jour, lues dans moneypuck.com/moneypuck/dates/AAAAMMJJ.htm
+    (la page que la page d'accueil de MoneyPuck charge). Clé : (visiteur, domicile).
+    Avant le match = probabilité d'avant-match ; pendant/après = probabilité en direct (ignorée)."""
     hit = _cache.get("mp-probas")
     if hit and time.time() - hit[0] < COTES_TTL:
         return hit[1]
+    url = f"https://moneypuck.com/moneypuck/dates/{datetime.now(TZ).strftime('%Y%m%d')}.htm"
     probas = {}
-    for essai in (url, "https://moneypuck.com/moneypuck/predictions/todaysGames.csv"):
-        try:
-            r = await _client.get(essai, follow_redirects=True)
-            if r.status_code != 200 or "," not in r.text[:200]:
+    try:
+        r = await _client.get(url, follow_redirects=True)
+        r.raise_for_status()
+        for tr in re.split(r"(?i)<tr>", r.text)[1:]:
+            equipes = re.findall(r"logos/([A-Z.]{2,4})\.png", tr)
+            pcts = re.findall(r"<h2>\s*([\d.]+)%\s*</h2>", tr)
+            if len(equipes) < 2 or len(pcts) < 2:
                 continue
-            rows = list(csv.DictReader(io.StringIO(r.text)))
-            _cotes_diag["mp_colonnes"] = list(rows[0])[:25] if rows else []
-            for row in rows:
-                dom = _code_mp(row.get("homeTeam") or row.get("home_team") or row.get("home"))
-                vis = _code_mp(row.get("awayTeam") or row.get("away_team") or row.get("away"))
-                p = _f(row, "homeWinProbability", "home_win_probability", "homeWinProb", "preGameHomeTeamWinOdds", defaut=-1)
-                if dom and vis and p >= 0:
-                    probas[(vis, dom)] = p / 100 if p > 1 else p
-            if probas:
-                break
-        except (httpx.HTTPError, ValueError):
-            continue
+            vis, dom = _code_mp(equipes[0]), _code_mp(equipes[1])
+            score = re.search(r">\s*\d+\s*-\s*\d+\s*<", tr)
+            probas[(vis, dom)] = {"vis": float(pcts[0]), "dom": float(pcts[1]),
+                                  "avant_match": not score}
+    except httpx.HTTPError as e:
+        _cotes_diag["moneypuck"] = f"erreur {type(e).__name__}"
     if not probas:
-        try:  # découverte : quels fichiers la page d'accueil charge-t-elle ?
-            r = await _client.get("https://moneypuck.com/index.html", follow_redirects=True)
-            _cotes_diag["mp_fichiers"] = sorted(set(re.findall(r'["\']([^"\']+\.(?:csv|json|js))["\']', r.text)))[:40]
-            _cotes_diag["mp_index_len"] = len(r.text)
-            _cotes_diag["mp_index_extraits"] = [r.text[max(0, m.start() - 150):m.end() + 150]
-                                                for m in re.finditer(r"\.load\(|includedContent'|\.htm[l]?[\"']|\$\.get|fetch\(|ajax", r.text)][:15]
-            idx = r.text.find("todayString")
-            _cotes_diag["mp_todaystring"] = r.text[max(0, idx - 600):idx + 200] if idx >= 0 else None
-            auj = datetime.now(TZ)
-            for fmt in ("%Y%m%d", "%Y-%m-%d"):
-                u = f"https://moneypuck.com/moneypuck/dates/{auj.strftime(fmt)}.htm"
-                rd = await _client.get(u, follow_redirects=True)
-                _cotes_diag[f"mp_dates_{fmt}"] = f"{rd.status_code} {len(rd.text)} " + rd.text[:2500]
-            for js in ():
-                rj = await _client.get(f"https://moneypuck.com/{js}", follow_redirects=True)
-                _cotes_diag["mp_part2_debut"] = f"{rj.status_code} {len(rj.text)} " + rj.text[:400]
-                _cotes_diag["mp_part2_urls"] = sorted(set(re.findall(r'["\']([^"\'\s]{4,120})["\']', rj.text)))[:80]
-        except httpx.HTTPError as e:
-            _cotes_diag["mp_fichiers"] = f"erreur {type(e).__name__}"
+        _cotes_diag.setdefault("moneypuck", "aucun match trouvé dans la page du jour")
     _cache["mp-probas"] = (time.time(), probas)
     return probas
 
@@ -2101,8 +2082,8 @@ async def cotes_matchs(equipe: str | None = None) -> dict:
                 m["total"] = (f'{g["dom"].get("total_ligne")} {_am(g["dom"]["total"])} / '
                               f'{g["vis"].get("total_ligne")} {_am(g["vis"].get("total"))}')
         p = probas.get((vis, dom))
-        if p is not None:
-            m.update({"moneypuck_dom": round(100 * p, 1), "moneypuck_vis": round(100 * (1 - p), 1)})
+        if p is not None and p["avant_match"]:
+            m.update({"moneypuck_dom": p["dom"], "moneypuck_vis": p["vis"]})
             if "marche_dom" in m:
                 m["ecart_dom"] = round(m["moneypuck_dom"] - m["marche_dom"], 1)
                 m["ecart_vis"] = -m["ecart_dom"]
@@ -2124,21 +2105,6 @@ async def cotes_matchs(equipe: str | None = None) -> dict:
     if _cotes_diag:
         d["diag"] = dict(_cotes_diag)
     return d
-
-
-@mcp.custom_route("/diag/cotes", methods=["GET"])
-async def diag_cotes(request):
-    """Diagnostic temporaire (aucune donnée privée) : vide le cache et renvoie la structure brute."""
-    from starlette.responses import JSONResponse
-    _cache.pop(f"{API}/partner-game/CA/now", None)
-    _cache.pop("mp-probas", None)
-    _cotes_diag.clear()
-    try:
-        await _cotes_lnh()
-    except httpx.HTTPError as e:
-        _cotes_diag["lnh"] = repr(e)
-    await _probas_moneypuck()
-    return JSONResponse({"etat": "ok", **_cotes_diag, "mp_colonnes": dict(_cotes_diag)})
 
 
 @mcp.custom_route("/trios/{equipe}", methods=["GET"])
