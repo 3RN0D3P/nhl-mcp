@@ -2086,6 +2086,21 @@ async def cotes_matchs(equipe: str | None = None) -> dict:
     return d
 
 
+@mcp.custom_route("/diag/cotes", methods=["GET"])
+async def diag_cotes(request):
+    """Diagnostic temporaire (aucune donnée privée) : vide le cache et renvoie la structure brute."""
+    from starlette.responses import JSONResponse
+    _cache.pop(f"{API}/partner-game/CA/now", None)
+    _cache.pop("mp-probas", None)
+    _cotes_diag.clear()
+    try:
+        await _cotes_lnh()
+    except httpx.HTTPError as e:
+        _cotes_diag["lnh"] = repr(e)
+    await _probas_moneypuck()
+    return JSONResponse({"etat": "ok", **_cotes_diag})
+
+
 @mcp.custom_route("/trios/{equipe}", methods=["GET"])
 async def trios_json(request):
     """Hors du chemin secret, pour un capteur REST de Home Assistant : trios publics seulement."""
