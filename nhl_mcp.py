@@ -1946,6 +1946,141 @@ async def trios(equipe: str = "MTL") -> dict:
     return {"reponse": reponse, "equipe": eq, **d}
 
 
+# ---------- Cotes (API LNH, partenaires paris) et probabilités MoneyPuck ----------
+
+COTES_TTL = 600
+_cotes_diag: dict = {}
+
+
+def _proba_cote(v) -> float | None:
+    """Cote américaine (-150, +130) ou décimale (2.30) -> probabilité implicite (avec marge)."""
+    try:
+        t = str(v).strip().replace("−", "-")
+        x = float(t)
+    except (TypeError, ValueError):
+        return None
+    if t.startswith(("+", "-")) or abs(x) >= 100:
+        return (-x) / (-x + 100) if x < 0 else 100 / (x + 100)
+    return 1 / x if x > 1 else None
+
+
+def _dec(v) -> float | None:
+    p = _proba_cote(v)
+    return round(1 / p, 2) if p else None
+
+
+async def _cotes_lnh() -> list[dict]:
+    """Cotes moneyline des partenaires de la LNH (Canada) pour les matchs du moment."""
+    url = f"{API}/partner-game/CA/now"
+    hit = _cache.get(url)
+    if hit and time.time() - hit[0] < COTES_TTL:
+        return hit[1]
+    d = await _get(url)
+    jeux = d.get("games") or []
+    if not jeux:
+        _cotes_diag["lnh_cles"] = list(d)[:10]
+    res = []
+    for g in jeux:
+        ligne = {"game_id": g.get("gameId") or g.get("id"), "debut": g.get("startTimeUTC")}
+        for cote in ("homeTeam", "awayTeam"):
+            t = g.get(cote) or {}
+            cotes = []
+            for o in t.get("odds") or []:
+                v = o.get("value") if isinstance(o, dict) else o
+                if _proba_cote(v):
+                    cotes.append({"fournisseur": o.get("providerId") if isinstance(o, dict) else None,
+                                  "cote": v, "decimale": _dec(v)})
+            ligne["dom" if cote == "homeTeam" else "vis"] = {"equipe": t.get("abbrev"), "cotes": cotes}
+        res.append(ligne)
+    if jeux and not any(l["dom"]["cotes"] for l in res):
+        _cotes_diag["lnh_exemple"] = json.dumps(jeux[0])[:600]
+    _cache[url] = (time.time(), res)
+    return res
+
+
+async def _probas_moneypuck() -> dict:
+    """Probabilités de victoire d'avant-match de MoneyPuck, par paire (visiteur, domicile)."""
+    url = "https://moneypuck.com/moneypuck/predictions/predictions.csv"
+    hit = _cache.get("mp-probas")
+    if hit and time.time() - hit[0] < COTES_TTL:
+        return hit[1]
+    probas = {}
+    for essai in (url, "https://moneypuck.com/moneypuck/predictions/todaysGames.csv"):
+        try:
+            r = await _client.get(essai, follow_redirects=True)
+            if r.status_code != 200 or "," not in r.text[:200]:
+                continue
+            rows = list(csv.DictReader(io.StringIO(r.text)))
+            _cotes_diag["mp_colonnes"] = list(rows[0])[:25] if rows else []
+            for row in rows:
+                dom = _code_mp(row.get("homeTeam") or row.get("home_team") or row.get("home"))
+                vis = _code_mp(row.get("awayTeam") or row.get("away_team") or row.get("away"))
+                p = _f(row, "homeWinProbability", "home_win_probability", "homeWinProb", "preGameHomeTeamWinOdds", defaut=-1)
+                if dom and vis and p >= 0:
+                    probas[(vis, dom)] = p / 100 if p > 1 else p
+            if probas:
+                break
+        except (httpx.HTTPError, ValueError):
+            continue
+    if not probas:
+        try:  # découverte : quels fichiers la page d'accueil charge-t-elle ?
+            r = await _client.get("https://moneypuck.com/index.html", follow_redirects=True)
+            _cotes_diag["mp_fichiers"] = sorted(set(re.findall(r'["\']([^"\']+\.(?:csv|json|js))["\']', r.text)))[:40]
+        except httpx.HTTPError as e:
+            _cotes_diag["mp_fichiers"] = f"erreur {type(e).__name__}"
+    _cache["mp-probas"] = (time.time(), probas)
+    return probas
+
+
+@mcp.tool(output_schema=None)
+@_outil_texte
+async def cotes_matchs(equipe: str | None = None) -> dict:
+    """COTES (moneyline) des matchs de la LNH d'aujourd'hui, probabilité implicite du marché (sans marge)
+    et probabilité de victoire de MONEYPUCK, avec l'écart entre les deux.
+    « Les cotes du CH ce soir ? », « qui est favori ? », « probabilités MoneyPuck », « valeur », « bet » -> cet outil.
+    equipe : optionnelle, pour un seul match."""
+    _cotes_diag.clear()
+    eq = _equipe(equipe) if equipe else None
+    try:
+        jeux = await _cotes_lnh()
+    except httpx.HTTPError as e:
+        jeux, _cotes_diag["lnh"] = [], f"erreur {type(e).__name__}"
+    probas = await _probas_moneypuck()
+    sortie = []
+    for g in jeux:
+        dom, vis = g["dom"]["equipe"], g["vis"]["equipe"]
+        if eq and eq not in (dom, vis):
+            continue
+        cd = [c["decimale"] for c in g["dom"]["cotes"] if c["decimale"]]
+        cv = [c["decimale"] for c in g["vis"]["cotes"] if c["decimale"]]
+        m = {"match": f"{vis} @ {dom}", "debut": g.get("debut")}
+        if cd and cv:
+            md, mv = max(cd), max(cv)  # meilleure cote offerte
+            pd, pv = 1 / md, 1 / mv
+            m.update({"cote_dom": md, "cote_vis": mv,
+                      "marche_dom": round(100 * pd / (pd + pv), 1), "marche_vis": round(100 * pv / (pd + pv), 1)})
+        p = probas.get((vis, dom))
+        if p is not None:
+            m.update({"moneypuck_dom": round(100 * p, 1), "moneypuck_vis": round(100 * (1 - p), 1)})
+            if "marche_dom" in m:
+                m["ecart_dom"] = round(m["moneypuck_dom"] - m["marche_dom"], 1)
+        sortie.append(m)
+    morceaux = []
+    for m in sortie:
+        t = m["match"]
+        if "cote_dom" in m:
+            t += f' : cotes {m["cote_vis"]} / {m["cote_dom"]} (marché {m["marche_vis"]} % / {m["marche_dom"]} %)'
+        if "moneypuck_dom" in m:
+            t += f', MoneyPuck {m["moneypuck_vis"]} % / {m["moneypuck_dom"]} %'
+        morceaux.append(t)
+    reponse = ("Matchs du jour (visiteur / domicile) — " + " ; ".join(morceaux) + ".") if morceaux \
+        else "Aucune cote disponible pour l'instant."
+    d = {"reponse": reponse, "matchs": sortie}
+    if _cotes_diag:
+        d["diag"] = dict(_cotes_diag)
+    return d
+
+
 @mcp.custom_route("/trios/{equipe}", methods=["GET"])
 async def trios_json(request):
     """Hors du chemin secret, pour un capteur REST de Home Assistant : trios publics seulement."""
