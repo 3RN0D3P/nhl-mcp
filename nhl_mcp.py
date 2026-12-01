@@ -2050,7 +2050,14 @@ async def _probas_moneypuck() -> dict:
             _cotes_diag["mp_index_len"] = len(r.text)
             _cotes_diag["mp_index_extraits"] = [r.text[max(0, m.start() - 150):m.end() + 150]
                                                 for m in re.finditer(r"\.load\(|includedContent'|\.htm[l]?[\"']|\$\.get|fetch\(|ajax", r.text)][:15]
-            for js in ("jss/part2.js",):
+            idx = r.text.find("todayString")
+            _cotes_diag["mp_todaystring"] = r.text[max(0, idx - 600):idx + 200] if idx >= 0 else None
+            auj = datetime.now(TZ)
+            for fmt in ("%Y%m%d", "%Y-%m-%d"):
+                u = f"https://moneypuck.com/moneypuck/dates/{auj.strftime(fmt)}.htm"
+                rd = await _client.get(u, follow_redirects=True)
+                _cotes_diag[f"mp_dates_{fmt}"] = f"{rd.status_code} {len(rd.text)} " + rd.text[:2500]
+            for js in ():
                 rj = await _client.get(f"https://moneypuck.com/{js}", follow_redirects=True)
                 _cotes_diag["mp_part2_debut"] = f"{rj.status_code} {len(rj.text)} " + rj.text[:400]
                 _cotes_diag["mp_part2_urls"] = sorted(set(re.findall(r'["\']([^"\'\s]{4,120})["\']', rj.text)))[:80]
