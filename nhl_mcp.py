@@ -1970,33 +1970,53 @@ def _dec(v) -> float | None:
 
 
 async def _cotes_lnh() -> list[dict]:
-    """Cotes moneyline des partenaires de la LNH (Canada) pour les matchs du moment."""
+    """Cotes du partenaire paris de la LNH (Canada) : moneyline, puck line, total, par match."""
     url = f"{API}/partner-game/CA/now"
     hit = _cache.get(url)
     if hit and time.time() - hit[0] < COTES_TTL:
         return hit[1]
     d = await _get(url)
-    jeux = d.get("games") or []
-    if not jeux:
-        _cotes_diag["lnh_cles"] = list(d)[:10]
+    partenaire = d.get("bettingPartner") or {}
+    livre = partenaire.get("name") if isinstance(partenaire, dict) else None
+    maintenant = datetime.now(TZ)
     res = []
-    for g in jeux:
-        ligne = {"game_id": g.get("gameId") or g.get("id"), "debut": g.get("startTimeUTC")}
-        for cote in ("homeTeam", "awayTeam"):
+    for g in d.get("games") or []:
+        debut = g.get("startTimeUTC")
+        try:
+            commence = datetime.fromisoformat(debut.replace("Z", "+00:00")) <= maintenant
+        except (AttributeError, ValueError):
+            commence = False
+        ligne = {"game_id": g.get("gameId"), "debut": debut, "commence": commence, "livre": livre}
+        for cote, cle in (("homeTeam", "dom"), ("awayTeam", "vis")):
             t = g.get(cote) or {}
-            cotes = []
+            info = {"equipe": t.get("abbrev")}
             for o in t.get("odds") or []:
-                v = o.get("value") if isinstance(o, dict) else o
-                if _proba_cote(v):
-                    cotes.append({"fournisseur": o.get("providerId") if isinstance(o, dict) else None,
-                                  "cote": v, "decimale": _dec(v)})
-            ligne["dom" if cote == "homeTeam" else "vis"] = {"equipe": t.get("abbrev"), "cotes": cotes}
+                desc, v, q = o.get("description"), o.get("value"), o.get("qualifier") or ""
+                if desc == "MONEY_LINE_2_WAY":
+                    info["ml"] = v
+                elif desc == "PUCK_LINE":
+                    info["pl"], info["pl_ligne"] = v, q
+                elif desc == "OVER_UNDER":
+                    info["total"], info["total_ligne"] = v, q
+            ligne[cle] = info
         res.append(ligne)
-    if jeux:
-        _cotes_diag["lnh_exemple"] = json.dumps(jeux[0])[:900]
-        _cotes_diag["lnh_cles"] = [k for k in d if k != "games"]
     _cache[url] = (time.time(), res)
     return res
+
+
+def _sans_marge(a, b) -> tuple[float, float] | None:
+    pa, pb = _proba_cote(a), _proba_cote(b)
+    if not pa or not pb or abs(float(a)) >= 5000 or abs(float(b)) >= 5000:
+        return None  # marché suspendu ou absent
+    return round(100 * pa / (pa + pb), 1), round(100 * pb / (pa + pb), 1)
+
+
+def _am(v) -> str:
+    try:
+        x = int(float(v))
+    except (TypeError, ValueError):
+        return "?"
+    return f"+{x}" if x > 0 else str(x)
 
 
 async def _probas_moneypuck() -> dict:
@@ -2059,30 +2079,40 @@ async def cotes_matchs(equipe: str | None = None) -> dict:
         dom, vis = g["dom"]["equipe"], g["vis"]["equipe"]
         if eq and eq not in (dom, vis):
             continue
-        cd = [c["decimale"] for c in g["dom"]["cotes"] if c["decimale"]]
-        cv = [c["decimale"] for c in g["vis"]["cotes"] if c["decimale"]]
-        m = {"match": f"{vis} @ {dom}", "debut": g.get("debut")}
-        if cd and cv:
-            md, mv = max(cd), max(cv)  # meilleure cote offerte
-            pd, pv = 1 / md, 1 / mv
-            m.update({"cote_dom": md, "cote_vis": mv,
-                      "marche_dom": round(100 * pd / (pd + pv), 1), "marche_vis": round(100 * pv / (pd + pv), 1)})
+        m = {"match": f"{vis} @ {dom}", "debut": g.get("debut"), "livre": g.get("livre")}
+        if g["commence"]:
+            m["statut"] = "commencé (cotes en direct ignorées)"
+        else:
+            nv = _sans_marge(g["dom"].get("ml"), g["vis"].get("ml"))
+            if nv:
+                m.update({"ml_dom": _am(g["dom"]["ml"]), "ml_vis": _am(g["vis"]["ml"]),
+                          "marche_dom": nv[0], "marche_vis": nv[1]})
+            if g["dom"].get("pl") is not None:
+                m["puck_line"] = (f'{dom} {g["dom"].get("pl_ligne")} {_am(g["dom"]["pl"])} / '
+                                  f'{vis} {g["vis"].get("pl_ligne")} {_am(g["vis"].get("pl"))}')
+            if g["dom"].get("total") is not None:
+                m["total"] = (f'{g["dom"].get("total_ligne")} {_am(g["dom"]["total"])} / '
+                              f'{g["vis"].get("total_ligne")} {_am(g["vis"].get("total"))}')
         p = probas.get((vis, dom))
         if p is not None:
             m.update({"moneypuck_dom": round(100 * p, 1), "moneypuck_vis": round(100 * (1 - p), 1)})
             if "marche_dom" in m:
                 m["ecart_dom"] = round(m["moneypuck_dom"] - m["marche_dom"], 1)
+                m["ecart_vis"] = -m["ecart_dom"]
         sortie.append(m)
     morceaux = []
     for m in sortie:
         t = m["match"]
-        if "cote_dom" in m:
-            t += f' : cotes {m["cote_vis"]} / {m["cote_dom"]} (marché {m["marche_vis"]} % / {m["marche_dom"]} %)'
+        if m.get("statut"):
+            t += " : " + m["statut"]
+        elif "ml_dom" in m:
+            t += f' : {m["ml_vis"]} / {m["ml_dom"]} (marché {m["marche_vis"]} % / {m["marche_dom"]} %)'
         if "moneypuck_dom" in m:
             t += f', MoneyPuck {m["moneypuck_vis"]} % / {m["moneypuck_dom"]} %'
         morceaux.append(t)
-    reponse = ("Matchs du jour (visiteur / domicile) — " + " ; ".join(morceaux) + ".") if morceaux \
-        else "Aucune cote disponible pour l'instant."
+    livre = next((m["livre"] for m in sortie if m.get("livre")), None)
+    reponse = (f"Cotes {('(' + livre + ') ') if livre else ''}visiteur / domicile — " + " ; ".join(morceaux) + ".") \
+        if morceaux else "Aucune cote disponible pour l'instant."
     d = {"reponse": reponse, "matchs": sortie}
     if _cotes_diag:
         d["diag"] = dict(_cotes_diag)
