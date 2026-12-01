@@ -2027,10 +2027,13 @@ async def _probas_moneypuck() -> dict:
         try:  # découverte : quels fichiers la page d'accueil charge-t-elle ?
             r = await _client.get("https://moneypuck.com/index.html", follow_redirects=True)
             _cotes_diag["mp_fichiers"] = sorted(set(re.findall(r'["\']([^"\']+\.(?:csv|json|js))["\']', r.text)))[:40]
-            for js in ("jss/part2.js", "jss/geo2.js"):
+            _cotes_diag["mp_index_len"] = len(r.text)
+            _cotes_diag["mp_index_extraits"] = [r.text[max(0, m.start() - 150):m.end() + 150]
+                                                for m in re.finditer(r"(?i)win|predict|odds|%", r.text)][:12]
+            for js in ("jss/part2.js",):
                 rj = await _client.get(f"https://moneypuck.com/{js}", follow_redirects=True)
-                _cotes_diag[f"mp_{js}"] = sorted(set(re.findall(
-                    r'["\']([^"\'\s]*(?:\.csv|\.json|predict|gameData|todays)[^"\'\s]*)["\']', rj.text, re.I)))[:40]
+                _cotes_diag["mp_part2_debut"] = f"{rj.status_code} {len(rj.text)} " + rj.text[:400]
+                _cotes_diag["mp_part2_urls"] = sorted(set(re.findall(r'["\']([^"\'\s]{4,120})["\']', rj.text)))[:80]
         except httpx.HTTPError as e:
             _cotes_diag["mp_fichiers"] = f"erreur {type(e).__name__}"
     _cache["mp-probas"] = (time.time(), probas)
