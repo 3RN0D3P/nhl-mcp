@@ -1992,8 +1992,9 @@ async def _cotes_lnh() -> list[dict]:
                                   "cote": v, "decimale": _dec(v)})
             ligne["dom" if cote == "homeTeam" else "vis"] = {"equipe": t.get("abbrev"), "cotes": cotes}
         res.append(ligne)
-    if jeux and not any(l["dom"]["cotes"] for l in res):
-        _cotes_diag["lnh_exemple"] = json.dumps(jeux[0])[:600]
+    if jeux:
+        _cotes_diag["lnh_exemple"] = json.dumps(jeux[0])[:900]
+        _cotes_diag["lnh_cles"] = [k for k in d if k != "games"]
     _cache[url] = (time.time(), res)
     return res
 
@@ -2026,6 +2027,10 @@ async def _probas_moneypuck() -> dict:
         try:  # découverte : quels fichiers la page d'accueil charge-t-elle ?
             r = await _client.get("https://moneypuck.com/index.html", follow_redirects=True)
             _cotes_diag["mp_fichiers"] = sorted(set(re.findall(r'["\']([^"\']+\.(?:csv|json|js))["\']', r.text)))[:40]
+            for js in ("jss/part2.js", "jss/geo2.js"):
+                rj = await _client.get(f"https://moneypuck.com/{js}", follow_redirects=True)
+                _cotes_diag[f"mp_{js}"] = sorted(set(re.findall(
+                    r'["\']([^"\'\s]*(?:\.csv|\.json|predict|gameData|todays)[^"\'\s]*)["\']', rj.text, re.I)))[:40]
         except httpx.HTTPError as e:
             _cotes_diag["mp_fichiers"] = f"erreur {type(e).__name__}"
     _cache["mp-probas"] = (time.time(), probas)
