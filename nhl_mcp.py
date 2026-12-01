@@ -2062,19 +2062,48 @@ async def cotes_matchs(equipe: str | None = None) -> dict:
     except httpx.HTTPError as e:
         jeux, _cotes_diag["lnh"] = [], f"erreur {type(e).__name__}"
     probas = await _probas_moneypuck()
+    partenaire = {g["game_id"]: g for g in jeux}
+    # La grille du jour vient du calendrier LNH : le flux partenaire bascule tard sur la nouvelle journée.
+    try:
+        score = await _get(f"{API}/score/{datetime.now(TZ).date().isoformat()}")
+        du_jour = score.get("games") or []
+    except httpx.HTTPError as e:
+        du_jour, _cotes_diag["score"] = [], f"erreur {type(e).__name__}"
+    if du_jour and not any(g.get("id") in partenaire for g in du_jour):
+        _cotes_diag["flux_partenaire"] = "pas encore à jour pour aujourd'hui"
+        ex = du_jour[0]
+        _cotes_diag["score_odds_exemple"] = json.dumps({"h": (ex.get("homeTeam") or {}).get("odds"),
+                                                       "a": (ex.get("awayTeam") or {}).get("odds")})[:300]
     sortie = []
-    for g in jeux:
-        dom, vis = g["dom"]["equipe"], g["vis"]["equipe"]
+    for sg in du_jour:
+        dom = (sg.get("homeTeam") or {}).get("abbrev")
+        vis = (sg.get("awayTeam") or {}).get("abbrev")
         if eq and eq not in (dom, vis):
             continue
-        m = {"match": f"{vis} @ {dom}", "debut": g.get("debut"), "livre": g.get("livre")}
+        g = partenaire.get(sg.get("id"))
+        if not g:  # repli : cotes publiées dans le calendrier LNH (premier fournisseur)
+            def premiere(t):
+                for o in (t or {}).get("odds") or []:
+                    if _proba_cote(o.get("value")):
+                        return o.get("value")
+                return None
+            g = {"debut": sg.get("startTimeUTC"), "livre": None,
+                 "commence": sg.get("gameState") not in ("FUT", "PRE"),
+                 "dom": {"equipe": dom, "ml": premiere(sg.get("homeTeam"))},
+                 "vis": {"equipe": vis, "ml": premiere(sg.get("awayTeam"))}}
+        else:
+            g = {**g, "commence": sg.get("gameState") not in ("FUT", "PRE")}
+        m = {"match": f"{vis} @ {dom}", "debut": sg.get("startTimeUTC"), "livre": g.get("livre")}
         if g["commence"]:
             m["statut"] = "commencé (cotes en direct ignorées)"
         else:
-            nv = _sans_marge(g["dom"].get("ml"), g["vis"].get("ml"))
+            nv = _sans_marge(g["dom"].get("ml"), g["vis"].get("ml")) if g["dom"].get("ml") is not None and g["vis"].get("ml") is not None else None
             if nv:
-                m.update({"ml_dom": _am(g["dom"]["ml"]), "ml_vis": _am(g["vis"]["ml"]),
+                m.update({"ml_dom": _am(g["dom"]["ml"]) if abs(float(g["dom"]["ml"])) >= 100 else g["dom"]["ml"],
+                          "ml_vis": _am(g["vis"]["ml"]) if abs(float(g["vis"]["ml"])) >= 100 else g["vis"]["ml"],
                           "marche_dom": nv[0], "marche_vis": nv[1]})
+            else:
+                m["cotes"] = "pas encore publiées"
             if g["dom"].get("pl") is not None:
                 m["puck_line"] = (f'{dom} {g["dom"].get("pl_ligne")} {_am(g["dom"]["pl"])} / '
                                   f'{vis} {g["vis"].get("pl_ligne")} {_am(g["vis"].get("pl"))}')
@@ -2095,6 +2124,8 @@ async def cotes_matchs(equipe: str | None = None) -> dict:
             t += " : " + m["statut"]
         elif "ml_dom" in m:
             t += f' : {m["ml_vis"]} / {m["ml_dom"]} (marché {m["marche_vis"]} % / {m["marche_dom"]} %)'
+        elif m.get("cotes"):
+            t += " : cotes " + m["cotes"]
         if "moneypuck_dom" in m:
             t += f', MoneyPuck {m["moneypuck_vis"]} % / {m["moneypuck_dom"]} %'
         morceaux.append(t)
